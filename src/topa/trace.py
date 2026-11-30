@@ -1,9 +1,11 @@
-"""`topa round trace`: a round's records as one time-ordered trace, read-only.
+"""`topa round trace` and `topa trace publish`: a round's records as one time-ordered trace, read-only.
 
-The full trace holds every entry: the round's phases from the ledger, the TileFoundry
-analyses `provenance.json` records, the measurements of `topa round measure`, and the
-agent's thinking and tool calls from the archived session. The published trace keeps the
-phases, analyses and measurements, and counts what it leaves out.
+The full trace, a `schema.Trace`, holds every entry: the round's phases from the ledger, the
+TileFoundry analyses `provenance.json` records, the measurements of `topa round measure`, and the
+agent's thinking and tool calls from the archived session. It holds one op.
+
+The published trace, a `schema.PublishedTrace`, is made from a full trace: it keeps the phases
+and measurements, which the perf dashboard draws, and counts the session it leaves out.
 """
 
 from __future__ import annotations
@@ -14,12 +16,11 @@ import re
 from pathlib import Path
 from typing import Any
 
-from topa import ledger, measure
+from topa import ledger, measure, schema
 from topa.gate import FOUNDRY_KINDS
 
-SCHEMA = 1
 ROOFLINE = re.compile(r"roofline ideal-ns=(\d+) bound-by=(\w+)")
-PUBLISHED = ("phase", "foundry", "measure")
+PUBLISHED = ("phase", "measure")
 
 
 def _local(ts: float) -> str:
@@ -31,15 +32,16 @@ def _instant(ts: str) -> datetime.datetime:
 
 
 def _roofline(report: Path) -> dict[str, Any]:
-    """`ideal_ns` and `bound_by` of a TileFoundry analysis report, in its JSON or text form."""
+    """The ideal time, in microseconds, and `bound_by` of a TileFoundry analysis report, in its JSON or text form."""
     text = report.read_text(encoding="utf-8", errors="replace")
     try:
         functions = json.loads(text).get("functions", [])
         found = functions[0]["function_records"]["roofline"] if functions else {}
-        return {"ideal_ns": found.get("ideal_ns"), "bound_by": found.get("bound_by")}
+        ideal, bound = found.get("ideal_ns"), found.get("bound_by")
     except (ValueError, AttributeError, KeyError, IndexError, TypeError):
         match = ROOFLINE.search(text)
-        return {"ideal_ns": int(match[1]), "bound_by": match[2]} if match else {"ideal_ns": None, "bound_by": None}
+        ideal, bound = (int(match[1]), match[2]) if match else (None, None)
+    return {"ideal_us": None if ideal is None else ideal / 1000, "bound_by": bound}
 
 
 def _foundry(round_dir: Path, provenance: dict[str, Any]) -> list[dict[str, Any]]:
@@ -51,10 +53,9 @@ def _foundry(round_dir: Path, provenance: dict[str, Any]) -> list[dict[str, Any]
         report = round_dir / str((record or {}).get("report") or "")
         if not isinstance(record, dict) or not report.is_file():
             continue
-        op, _, case_id = str(record.get("workload") or "").partition(" ")
-        found.append({"ts": _local(report.stat().st_mtime), "t": "foundry", "kind": kind,
-                      "op": op or None, "case_id": case_id or None, "command": record.get("command"),
-                      **_roofline(report), "ts_source": "report-file"})
+        case_id = str(record.get("workload") or "").partition(" ")[2]
+        found.append({"timestamp": _local(report.stat().st_mtime), "type": "foundry", "kind": kind,
+                      "case_id": case_id or None, "command": record.get("command"), **_roofline(report)})
     return found
 
 
@@ -77,66 +78,64 @@ def _session(transcripts: Path) -> tuple[list[dict[str, Any]], int | None]:
             ts = _instant(record["timestamp"]).astimezone().isoformat(timespec="seconds")
             for block in message.get("content") or []:
                 if block.get("type") == "thinking":
-                    entries.append({"ts": ts, "t": "think", "text": block.get("thinking", "")})
+                    entries.append({"timestamp": ts, "type": "think", "text": block.get("thinking", "")})
                 elif block.get("type") == "tool_use":
-                    entries.append({"ts": ts, "t": "tool", "name": block.get("name"),
+                    entries.append({"timestamp": ts, "type": "tool", "name": block.get("name"),
                                     "arg": json.dumps(block.get("input"), ensure_ascii=False)})
     return entries, tokens if seen else None
 
 
-def export(round_dir: Path, view: dict[str, Any], transcripts: Path, *, published: bool = False) -> dict[str, Any]:
-    """The round's trace; *view* is its ledger view, *transcripts* the folder of its session transcripts."""
+def export(round_dir: Path, view: dict[str, Any], transcripts: Path) -> dict[str, Any]:
+    """The round's full trace; *view* is its ledger view, *transcripts* the folder of its session transcripts."""
     meta = {**view, **_json(round_dir / "round.json")}
     provenance = _json(round_dir / "provenance.json")
     slug = meta["round"]
+    # An issue's perf round learns its op from the issue, so `bench` names it.
+    ops = sorted({*meta.get("ops", ()), *filter(None, [meta.get("op")])} or set((provenance.get("bench") or {}).keys()))
+    if len(ops) != 1:
+        raise SystemExit(f"a trace holds one op; {slug} works {', '.join(ops) or 'none'}")
     entries = []
     for record in ledger.events():
         if record.get("round") != slug:
             continue
         if record["event"] == "create" and record.get("phase"):
-            entries.append({"ts": record["ts"], "t": "phase", "to": record["phase"], "reason": None})
+            entries.append({"timestamp": record["timestamp"], "type": "phase", "to": record["phase"], "reason": None})
         elif record["event"] == "transition":
-            entries.append({"ts": record["ts"], "t": "phase", "to": record["to"], "reason": record.get("reason")})
+            entries.append({"timestamp": record["timestamp"], "type": "phase", "to": record["to"], "reason": record.get("reason")})
     entries += _foundry(round_dir, provenance)
     found = measure.records(round_dir)
-    entries += [{"ts": r["ts"], "t": "measure", "title": r["title"], "commit": r["commit"],
-                 "busy_card": r["busy_card"], "rows": r["rows"]} for r in found]
+    entries += [{"timestamp": r["timestamp"], "type": "measure", "title": r["title"], "commit": r["commit"], "base": r["base"],
+                 "busy_card": r["busy_card"], "cases": [{k: v for k, v in case.items() if k != "op"} for case in r["cases"]]} for r in found]
     session, tokens = _session(transcripts)
     entries += session
-    entries.sort(key=lambda entry: _instant(entry["ts"]))
+    entries.sort(key=lambda entry: _instant(entry["timestamp"]))
     start = next((r for r in found if r["base"]), None)
-    floors = measure.floors(found)
-    refs = [{**row, "dram_floor_us": floors.get(measure.name(row["op"], row["case_id"]))}
-            for row in (start or {}).get("rows", [])]
-    # A row the base cannot run, such as a new op's, is unavailable there.
-    listed = {measure.name(row["op"], row["case_id"]) for row in refs}
-    for record in found:
-        for row in record["rows"]:
-            key = measure.name(row["op"], row["case_id"])
-            if key not in listed:
-                listed.add(key)
-                refs.append({"op": row["op"], "case_id": row["case_id"], "status": "unavailable", "us": None,
-                             "dram_floor_us": floors.get(key)})
-    issue, wiki = meta.get("issue"), meta.get("wiki")
-    trace = {
-        "schema": SCHEMA, "round": slug,
-        "source": {"kind": "issue", "ref": issue} if issue else {"kind": "wiki", "ref": wiki} if wiki
-        else {"kind": "none", "ref": None},
-        "ops": sorted({*meta.get("ops", ()), *filter(None, [meta.get("op")])}
-                      or set((provenance.get("bench") or {}).keys())),
+    return schema.checked(schema.Trace, {
+        "schema": schema.TRACE, "round": slug, "op": ops[0],
+        "source": meta.get("issue_url") if meta.get("issue") else meta.get("wiki"),
         "method": "foundry" if meta.get("kind") in FOUNDRY_KINDS else meta.get("kind"),
         "model": meta.get("model"), "effort": meta.get("effort"),
         "gpu": next((r["gpu"] for r in reversed(found) if r.get("gpu")), None),
-        "base": (start or {}).get("commit") or meta.get("tileops_base"), "pr": view.get("pr"),
-        "refs": refs, "entries": entries,
-    }
-    if published:
-        # Commands, reasons and titles are the agent's own text, which can hold local paths.
-        trace["entries"] = [{k: v for k, v in entry.items() if k not in ("command", "reason", "title")}
-                            for entry in entries if entry["t"] in PUBLISHED]
-        trace["activity"] = {"think_n": sum(e["t"] == "think" for e in session),
-                             "tool_n": sum(e["t"] == "tool" for e in session), "tokens": tokens}
-    return trace
+        "base_commit": (start or {}).get("commit") or meta.get("tileops_base"), "pr": view.get("pr"),
+        "tokens": tokens, "entries": entries,
+    })
+
+
+def publish(full: dict[str, Any]) -> dict[str, Any]:
+    """The published trace of the full trace *full*.
+
+    It keeps the phases and measurements, and counts the session it leaves out. A phase's reason is
+    the agent's own text, which can hold local paths, so it goes; a measurement's title stays, since
+    it says what the measured commit changed.
+    """
+    trace = schema.checked(schema.Trace, full)
+    entries = trace.pop("entries")
+    return schema.checked(schema.PublishedTrace, {
+        **trace,
+        "think_count": sum(e["type"] == "think" for e in entries),
+        "tool_count": sum(e["type"] == "tool" for e in entries),
+        "entries": [{k: v for k, v in e.items() if k != "reason"} for e in entries if e["type"] in PUBLISHED],
+    })
 
 
 def _json(path: Path) -> dict[str, Any]:
